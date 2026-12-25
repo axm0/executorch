@@ -31,8 +31,12 @@ from typing import Any, Optional
 
 import torch
 from executorch.exir.dialects._ops import ops as exir_ops
+from torch._prims_common import is_contiguous_or_false
 from torch.fx import Graph, Node
-from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.fx.experimental.symbolic_shapes import (
+    free_unbacked_symbols,
+    statically_known_true,
+)
 from torch.fx.node import map_arg
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -153,11 +157,10 @@ _VIEWS = {
     operator.getitem: operator.getitem,
 }
 
-# Not bmm and matmul: their results can be padded or transposed copies of a product.
+# Not bmm and matmul: Inductor may pad their rows, which leaves gaps between batches.
 _PRODUCTS = (
     exir_ops.edge.aten.addmm.default,
     exir_ops.edge.aten.linear.default,
-    exir_ops.edge.aten.mm.default,
 )
 
 
@@ -171,10 +174,17 @@ def _is_stored(node: Node) -> bool:
         node.meta["val"].shape[-1] % 8 == 0
     ):
         return False
-    # A linear that reads a slice can become a bmm, and add its bias in another step.
-    source = node.args[0].target
-    sliced = _VIEWS.get(source) == source
-    return not (sliced and node.target == exir_ops.edge.aten.linear.default)
+    if node.target != exir_ops.edge.aten.linear.default:
+        return True
+    # at::linear makes one product if its input and its bias, a vector, are contiguous.
+    # Only a layer norm and a program input surely are as recorded: Inductor's view_copy
+    # keeps the strides of a permuted tensor.
+    x, *bias = node.args[0], *node.args[2:], *node.kwargs.values()
+    is_input = x.op == "placeholder" and is_contiguous_or_false(x.meta["val"])
+    return (is_input or x.target == exir_ops.edge.aten.layer_norm.default) and all(
+        b.meta["val"].dim() == 1 and not getattr(b.target, "is_view", False)
+        for b in bias
+    )
 
 
 def _as_views(arg: Node) -> Node:
@@ -182,7 +192,8 @@ def _as_views(arg: Node) -> Node:
 
     - Inductor may not store that tensor: every view would get a buffer of its own;
     - a row would get gaps;
-    - an offset may not fit in int32, in which the kernels compute them.
+    - an offset may not fit in int32, in which the kernels compute them;
+    - a stride has a data-dependent length: Inductor cannot prove that it is its own.
     """
     steps, view = [], arg
     while view.target in _VIEWS and not view.kwargs:
@@ -197,6 +208,8 @@ def _as_views(arg: Node) -> Node:
     end = sum((size - 1) * stride for size, stride in zip(sizes, strides))
     fits = statically_known_true(end < 2**31)
     if not fits or not statically_known_true(strides[-1] == 1):
+        return arg
+    if free_unbacked_symbols(strides):
         return arg
     for (op, args), value in zip(steps, values[1:]):
         view = view.graph.call_function(op, (view, *args))

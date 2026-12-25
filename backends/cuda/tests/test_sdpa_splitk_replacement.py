@@ -384,7 +384,9 @@ class TestSDPAKernelSupportCheck(unittest.TestCase):
 
         node = self._sdpa_node((1, 2, 256, 8))
         query = node.args[0]
-        query.meta["val"] = query.meta["val"][:, :, :1]
+        with query.meta["val"].fake_mode:
+            token = torch.empty(1, 2, 1, 8, dtype=torch.bfloat16, device="cuda")
+        query.meta["val"] = token
         kernel = plan_sdpa(node).candidate("sdpa").kernel
         self.assertIs(kernel, torch.ops.triton.sdpa)
 
@@ -424,7 +426,7 @@ class TestSDPAReadsViews(unittest.TestCase):
         if importlib.util.find_spec("triton") is None:
             self.skipTest("Triton required")
 
-    def _edge_graph(self, attend, dynamic_shapes=None, tokens=5):
+    def _edge_graph(self, attend, dynamic_shapes=None, tokens=5, turned=False):
         from executorch.backends.aoti.passes.replace_view_copy_with_view import (
             ReplaceViewCopyWithViewPass,
         )
@@ -434,9 +436,13 @@ class TestSDPAReadsViews(unittest.TestCase):
             def forward(self, x):
                 return attend(x)
 
+        def example():
+            x = torch.randn(2, tokens, 192, dtype=torch.bfloat16)
+            return x.mT.contiguous().mT if turned else x
+
         graph_module = backend_graphs(
             Model,
-            lambda: torch.randn(2, tokens, 192, dtype=torch.bfloat16),
+            example,
             dynamic_shapes=dynamic_shapes,
             device="cpu",
         )["to_edge_transform_and_lower"]
@@ -449,6 +455,7 @@ class TestSDPAReadsViews(unittest.TestCase):
         )
 
         kernel = getattr(torch.ops.triton, kernel)
+        self.offsets = offsets = []
         strides, metadata = [], []
 
         class Run(torch.fx.Interpreter):
@@ -456,6 +463,7 @@ class TestSDPAReadsViews(unittest.TestCase):
                 out = super().run_node(node)
                 if node.target is kernel:
                     args, _ = self.fetch_args_kwargs_from_env(node)
+                    offsets.extend(t.storage_offset() for t in args[:3])
                     strides.extend(t.stride()[1:] for t in (*args[:3], out))
                     nodes = (*node.args[:3], node)
                     metadata.extend(n.meta["val"].stride()[1:] for n in nodes)
@@ -504,6 +512,7 @@ class TestSDPAReadsViews(unittest.TestCase):
             with self.subTest(attend=attend.__name__, dynamic=shapes is not None):
                 strides = self._strides(attend, shapes)
                 self.assertEqual(strides[:3], [self.SPLIT] * 3)
+                self.assertEqual(self.offsets, [0, 64, 128])
 
     def test_joined_heads_are_not_copied(self):
         def joined(x):
@@ -567,11 +576,13 @@ class TestSDPAReadsViews(unittest.TestCase):
 
     def test_only_stored_tensors_are_not_copied(self):
         """Inductor computes most other tensors again for each view of them."""
+        bias = torch.ones(64, dtype=torch.bfloat16)
         products = (
             lambda x, w: F.linear(x, w),
-            lambda x, w: F.linear(x, w, w[0]),
+            lambda x, w: F.linear(F.layer_norm(x, (192,)), w),
+            # Some vision transformers join the bias.
+            lambda x, w: F.linear(x, w, torch.cat((bias, bias, bias))),
             lambda x, w: F.linear(x, w).transpose(1, 2).transpose(1, 2),
-            lambda x, w: torch.mm(x.view(10, 192), w),
             lambda x, w: torch.addmm(w[0], x.view(10, 192), w),
         )
         others = (
@@ -579,13 +590,18 @@ class TestSDPAReadsViews(unittest.TestCase):
             lambda x, w: F.linear(x, w).clamp(-1, 1),
             lambda x, w: F.linear(x, w).float().bfloat16(),
             lambda x, w: x @ w,
-            # A width of 196, and products of a slice.
+            lambda x, w: torch.bmm(x, w.expand(2, 192, 192)),
+            # A width of 196, a column or a matrix as the bias, a slice as the input.
             lambda x, w: F.linear(x, torch.cat((w, w[:4])))[..., :192],
+            lambda x, w: F.linear(x, w, w[:, 0]),
+            lambda x, w: F.linear(x, w, x[0] + 1),
             lambda x, w: F.linear(torch.cat((x, x), 1)[:, 1:6], w),
-            lambda x, w: F.linear(torch.cat((x, x), 1)[:, 1:6], w, w[0]),
         )
-        cases = [(f, self.SPLIT) for f in products] + [(f, (80, 16, 1)) for f in others]
-        for i, (project, strides) in enumerate(cases):
+        copies = (80, 16, 1)
+        cases = [(f, False, self.SPLIT) for f in products]
+        cases += [(f, False, copies) for f in others]
+        cases.append((products[0], True, copies))  # A permuted program input.
+        for i, (project, turned, strides) in enumerate(cases):
 
             def attend(x, project=project):
                 # The weight can be computed too, as with a merged LoRA branch.
@@ -593,7 +609,46 @@ class TestSDPAReadsViews(unittest.TestCase):
                 return F.scaled_dot_product_attention(*self._split(projection))
 
             with self.subTest(case=i):
-                self.assertEqual(self._strides(attend)[:3], [strides] * 3)
+                found = self._strides(attend, turned=turned)
+                self.assertEqual(found[:3], [strides] * 3)
+
+    def test_arguments_given_by_name_count(self):
+        """``exir.load`` gives a bias and the dim of a slice by name."""
+        from executorch.backends.cuda.triton.routing import _as_views, _is_stored
+        from executorch.exir.dialects._ops import ops as exir_ops
+
+        graph = torch.fx.Graph()
+        x, bias = graph.placeholder("x"), graph.placeholder("bias")
+        column = graph.call_function(exir_ops.edge.aten.select.int, (x, 1, 0))
+        x.meta["val"] = torch.zeros(64, 64)
+        bias.meta["val"] = column.meta["val"] = torch.zeros(64)
+        for vector, stored in ((bias, True), (column, False)):
+            product = graph.call_function(
+                exir_ops.edge.aten.linear.default, (x, x), {"bias": vector}
+            )
+            product.meta["val"] = torch.zeros(64, 64)
+            with self.subTest(bias=vector.name):
+                self.assertEqual(_is_stored(product), stored)
+        half = graph.call_function(
+            exir_ops.edge.aten.slice.Tensor, (x,), {"dim": 1, "end": 32}
+        )
+        half.meta["val"] = x.meta["val"][:, :32]
+        self.assertIs(_as_views(half), half)
+
+    def test_heads_of_a_data_dependent_length_are_copied(self):
+        """Inductor cannot prove that their strides are those of the input."""
+        from executorch.backends.cuda.triton.routing import _as_views
+        from executorch.exir.dialects._ops import ops as exir_ops
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        with FakeTensorMode(shape_env=ShapeEnv()):
+            tokens = torch.ones(5).nonzero().shape[0]
+            x.meta["val"] = torch.empty(2, tokens, 192)
+            q = graph.call_function(exir_ops.edge.aten.slice.Tensor, (x, 2, 0, 64))
+            self.assertIs(_as_views(q), q)
 
     def test_views_with_large_offsets_stay_copies(self):
         """The kernels compute offsets in int32."""
