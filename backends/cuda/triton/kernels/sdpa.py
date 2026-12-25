@@ -14,7 +14,7 @@
 # Pack GQA folds multiple Q heads that share the same KV head into the M
 # (sequence) dimension of a single tile, so K/V are loaded once per KV head
 # instead of once per Q head. The power-of-2 kernel autotunes whether to pack
-# along with its tile; the non-power-of-2 kernel keeps the tile-utilization
+# along with its tile; the padding kernel keeps the tile-utilization
 # heuristic, which packs for short seqlen_q (e.g. decode) and not for long
 # seqlen_q (e.g. prefill).
 
@@ -78,9 +78,9 @@ def _visible_mask_scenarios(args) -> list[bool]:
     return [True] * len(_kv_len_scenarios(args))
 
 
-def _is_power_of_2(n: int) -> bool:
-    """Check if n is a power of 2."""
-    return n > 0 and (n & (n - 1)) == 0
+def _is_tile_size(n: int) -> bool:
+    """Whether n 16-bit values can be a ``tl.dot`` tile: a power of 2, >= 16 on NVIDIA."""
+    return n >= (16 if torch.version.hip is None else 1) and (n & (n - 1)) == 0
 
 
 # KV length at/above which split-K attention is used instead of the standard
@@ -192,8 +192,8 @@ def _decode_splitk_config(
 def _next_power_of_2(x: int) -> int:
     """Get the next power of 2 >= x, clamped to [16, 256].
 
-    Used for HEAD_DIM tiling where tile sizes below 16 waste warps
-    and head dims above 256 are unsupported.
+    Used for HEAD_DIM tiling. On NVIDIA ``tl.dot`` sums over at least 16 values.
+    Only heads of up to 256 values are padded.
     """
     if x <= 16:
         return 16
@@ -286,9 +286,9 @@ def _validate_qkv_shapes(
         raise RuntimeError(
             f"Head dimension must match across Q, K, V; got D_q={D_q}, D_k={D_k}, D_v={D_v}."
         )
-    # Heads that are not a power of 2 must fit in one tile, and
+    # Heads that are padded must fit in one tile, and
     # _next_power_of_2 caps the tile at 256.
-    if not _is_power_of_2(D_q) and _next_power_of_2(D_q) < D_q:
+    if not _is_tile_size(D_q) and _next_power_of_2(D_q) < D_q:
         raise RuntimeError(
             "Head dimensions that are not a power of 2 must be at most "
             f"{_next_power_of_2(D_q)}; got D={D_q}."
@@ -302,10 +302,10 @@ def _validate_qkv_shapes(
 
 
 # ==============================================================================
-# Non-power-of-2 HEAD_DIM kernel
+# Padded HEAD_DIM kernel
 # ==============================================================================
 @triton.jit
-def _sdpa_fwd_kernel_non_pow2(
+def _sdpa_fwd_kernel_padded(
     q_ptr,
     k_ptr,
     v_ptr,
@@ -349,7 +349,7 @@ def _sdpa_fwd_kernel_non_pow2(
     MASK_IS_CAUSAL: tl.constexpr = False,
 ):
     """
-    SDPA forward kernel for non-power-of-2 HEAD_DIM.
+    SDPA forward kernel for a HEAD_DIM that is not a tile size.
     Uses dynamic masking to handle arbitrary head dimensions.
 
     PACK_GQA: when True, multiple Q heads sharing the same KV head are
@@ -1204,7 +1204,7 @@ def _launch_pow2_kernel(
     )
 
 
-def _launch_non_pow2_kernel(
+def _launch_padded_kernel(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
@@ -1225,7 +1225,7 @@ def _launch_non_pow2_kernel(
     HAS_KV_LEN: bool = False,
     mask_is_causal: bool = False,
 ) -> None:
-    """Launch non-power-of-2 SDPA kernel with dynamic HEAD_DIM masking."""
+    """Launch padded SDPA kernel with dynamic HEAD_DIM masking."""
     stride_qb, stride_qh, stride_qm, stride_qd = query.stride()
     stride_kb, stride_kh, stride_kn, stride_kd = key.stride()
     stride_vb, stride_vh, stride_vn, stride_vd = value.stride()
@@ -1246,18 +1246,18 @@ def _launch_non_pow2_kernel(
 
     if HAS_MASK:
         mask_ptr = attn_mask
-        stride_mb_np2 = attn_mask.stride(0)
-        stride_mh_np2 = attn_mask.stride(1)
-        stride_mlq_np2 = attn_mask.stride(2)
-        stride_mlk_np2 = attn_mask.stride(3)
+        stride_mb = attn_mask.stride(0)
+        stride_mh = attn_mask.stride(1)
+        stride_mlq = attn_mask.stride(2)
+        stride_mlk = attn_mask.stride(3)
     else:
         mask_ptr = 0
-        stride_mb_np2 = stride_mh_np2 = stride_mlq_np2 = stride_mlk_np2 = 0
+        stride_mb = stride_mh = stride_mlq = stride_mlk = 0
 
-    def grid_non_pow2(meta):
+    def grid(meta):
         return (triton.cdiv(Lq_packed, meta["BLOCK_M"]), B * H_grid)
 
-    wrap_triton(_sdpa_fwd_kernel_non_pow2)[grid_non_pow2](
+    wrap_triton(_sdpa_fwd_kernel_padded)[grid](
         query,
         key,
         value,
@@ -1285,10 +1285,10 @@ def _launch_non_pow2_kernel(
         stride_oh,
         stride_om,
         stride_od,
-        stride_mb_np2,
-        stride_mh_np2,
-        stride_mlq_np2,
-        stride_mlk_np2,
+        stride_mb,
+        stride_mh,
+        stride_mlq,
+        stride_mlk,
         sm_scale,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
@@ -1389,10 +1389,10 @@ def sdpa(
     mask_is_causal = is_causal and HAS_KV_LEN
     kernel_is_causal = is_causal and not mask_is_causal
 
-    # Split-K dispatch with a kv_len bound, power-of-2 head dimension, and a
+    # Split-K dispatch with a kv_len bound, a head dimension that is a tile size, and a
     # large KV buffer. The legacy decode launcher remains isolated at L_q == 1;
     # the generalized launcher handles only verifier-sized query blocks.
-    if HAS_KV_LEN and _is_power_of_2(D) and L_kv >= _SPLITK_LKV_THRESHOLD:
+    if HAS_KV_LEN and _is_tile_size(D) and L_kv >= _SPLITK_LKV_THRESHOLD:
         if L_q == 1:
             _launch_decode_splitk(
                 query,
@@ -1440,7 +1440,7 @@ def sdpa(
             )
             return out
 
-    if _is_power_of_2(D):
+    if _is_tile_size(D):
         _launch_pow2_kernel(
             query,
             key,
@@ -1465,10 +1465,10 @@ def sdpa(
             mask_is_causal,
         )
     else:
-        # The non-pow2 kernel always uses BLOCK_M=32 and is not tuned over pack
+        # The padding kernel always uses BLOCK_M=32 and is not tuned over pack
         # GQA, so a tile-utilization rule decides it.
         pack_gqa = _should_pack_gqa(L_q, num_groups, 32)
-        _launch_non_pow2_kernel(
+        _launch_padded_kernel(
             query,
             key,
             value,
@@ -1920,9 +1920,9 @@ def sdpa_decode_splitk(
             raise RuntimeError(
                 f"H_q must be divisible by H_kv; got H_q={H_q}, H_kv={H_kv}"
             )
-        if not _is_power_of_2(D):
+        if not _is_tile_size(D):
             raise RuntimeError(
-                f"sdpa_decode_splitk requires power-of-2 head dim; got D={D}"
+                f"sdpa_decode_splitk requires a head dim that is a power of 2, >= 16 on NVIDIA; got D={D}"
             )
 
     num_groups = H_q // H_kv
@@ -2460,9 +2460,9 @@ def sdpa_small_query_splitk(
             raise RuntimeError(
                 f"H_q must be divisible by H_kv; got H_q={H_q}, H_kv={H_kv}"
             )
-        if not _is_power_of_2(D):
+        if not _is_tile_size(D):
             raise RuntimeError(
-                f"sdpa_small_query_splitk requires power-of-2 head dim; got D={D}"
+                f"sdpa_small_query_splitk requires a head dim that is a power of 2, >= 16 on NVIDIA; got D={D}"
             )
 
     num_groups = H_q // H_kv
@@ -2545,8 +2545,7 @@ def _pick_kernel(node: Node):
         and L_q == 1
         and isinstance(L_kv, int)
         and L_kv >= _SPLITK_LKV_THRESHOLD
-        and D > 0
-        and (D & (D - 1)) == 0  # power of 2
+        and _is_tile_size(D)
     ):
         return torch.ops.triton.sdpa_decode_splitk
 
