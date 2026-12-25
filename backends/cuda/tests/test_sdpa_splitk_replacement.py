@@ -579,8 +579,9 @@ class TestSDPAReadsViews(unittest.TestCase):
             lambda x, w: F.linear(x, w).clamp(-1, 1),
             lambda x, w: F.linear(x, w).float().bfloat16(),
             lambda x, w: x @ w,
-            # A width of 196, and a bias on the product of a slice.
+            # A width of 196, and products of a slice.
             lambda x, w: F.linear(x, torch.cat((w, w[:4])))[..., :192],
+            lambda x, w: F.linear(torch.cat((x, x), 1)[:, 1:6], w),
             lambda x, w: F.linear(torch.cat((x, x), 1)[:, 1:6], w, w[0]),
         )
         cases = [(f, self.SPLIT) for f in products] + [(f, (80, 16, 1)) for f in others]

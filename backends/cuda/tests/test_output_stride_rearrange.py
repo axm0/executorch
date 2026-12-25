@@ -232,7 +232,7 @@ class TestOutputStrideRearrange(unittest.TestCase):
         self._check_sdpa(SDPASparseMask().eval(), (q, k, v), "sparse-mask")
 
     def test_masked_sdpa_of_split_heads(self):
-        """The kernel reads the heads in place, on ROCm too."""
+        """The values match eager, on ROCm too."""
         torch.manual_seed(0)
         module = _Attention(nn.Identity, 4, 64).cuda().eval()
         x = torch.randn(2, 8, 64, dtype=torch.bfloat16, device="cuda")

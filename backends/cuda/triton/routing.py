@@ -171,10 +171,10 @@ def _is_stored(node: Node) -> bool:
         node.meta["val"].shape[-1] % 8 == 0
     ):
         return False
-    # PyTorch adds the bias in a step of its own if a linear reads a slice.
-    biased = node.target == exir_ops.edge.aten.linear.default and len(node.args) > 2
+    # A linear that reads a slice can become a bmm, and add its bias in another step.
     source = node.args[0].target
-    return not (biased and _VIEWS.get(source) == source)
+    sliced = _VIEWS.get(source) == source
+    return not (sliced and node.target == exir_ops.edge.aten.linear.default)
 
 
 def _as_views(arg: Node) -> Node:
