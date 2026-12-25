@@ -161,12 +161,12 @@ def emit_lifted_constant(P: "MLXProgramBuilder", value, dtype: torch.dtype) -> S
     and dtype. Dynamic values (SymInt Slots) emit a FullNode at runtime.
     """
 
-    # Fail in the support check, not at build, for a dtype MLX cannot hold.
+    # Fail in the support check, not at build, for a dtype this delegate cannot hold.
     scalar_type = torch_dtype_to_scalar_type(dtype)
     if isinstance(value, (int, float, bool)):
         return P.make_or_get_constant(
             f"_scalar_{value}_{dtype}",
-            torch.tensor(value, dtype=dtype),  # 0-D
+            torch.tensor(value, dtype=dtype, device="cpu"),  # 0-D
         )
 
     from executorch.backends.mlx.serialization.mlx_graph_schema import FullNode

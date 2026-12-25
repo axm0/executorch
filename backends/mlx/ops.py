@@ -86,7 +86,6 @@ from executorch.backends.mlx.serialization.mlx_graph_schema import (
     Expm1Node,
     ExpNode,
     FlipNode,
-    FloatOrVid,
     FloorDivideIntNode,
     FloorDivideNode,
     FloorNode,
@@ -857,9 +856,12 @@ _BINARY_OPS: List[Tuple[List[Any], Any, str, bool]] = [
 def _float64_compare_lift(node_cls: Any, b: Any) -> Tuple[Any, torch.dtype]:
     """Pick how to lift b for an int compare that eager runs in float64.
 
-    This delegate has no float64. For an int, i > 0.5 is i > 0 and i >= 0.5 is
-    i >= 1, so an int64 b gives eager's answer. A whole b matches eager up to
-    2^53. Returns None for b when no int can equal it.
+    This delegate has no float64 and keeps float64 tensors off it, so a is an
+    int or bool tensor. For an int, i > 0.5 is i > 0 and i >= 0.5 is i >= 1,
+    so an int64 b gives eager's answer. With a whole b, it does for ints up to
+    2^53. Returns None for b, for == and != only, when no int can equal it.
+    Returns float64 for a b that is not a finite float, which keeps the op on the
+    CPU. A b outside the int64 range stays there too: its int64 constant raises.
     """
     if not isinstance(b, float) or not math.isfinite(b):
         return b, torch.float64
@@ -875,8 +877,11 @@ def _float64_compare_lift(node_cls: Any, b: Any) -> Tuple[Any, torch.dtype]:
 def _make_binary_handler(node_cls: Any, op_name: str, lift_b: bool):
     """Create a handler for a binary op: (a, b) -> node_cls(a, b, out).
 
-    When lift_b is True, a scalar b is lifted to a 0-D tensor in eager's
-    promoted dtype, or in float32 to multiply or divide float16 or bfloat16.
+    When lift_b is True, a scalar b is lifted to a 0-D tensor in the dtype
+    eager computes in. For a float16 or bfloat16 multiply or divide, that is
+    float32, and the result is rounded back once. For an int compare that
+    eager runs in float64, which this delegate does not have,
+    _float64_compare_lift picks an int64 b, a constant result, or the CPU.
     """
 
     def handler(P: MLXProgramBuilder, n: Node) -> Slot:
@@ -1049,6 +1054,43 @@ for _targets, _node_cls, _op_name, _max_args in _REDUCTION_OPS:
     )
 
 
+def _emit_fill(
+    P: MLXProgramBuilder, node_cls: Any, n: Node, v: Any, **fields: Any
+) -> Slot:
+    """Fill the output of n with v, with a node_cls node that also takes fields.
+
+    A fill node holds v as a double. Of the dtypes this delegate takes, only
+    int64 holds ints a double cannot. For such an int, the node fills zeros and
+    an AddNode adds the int as a constant. For full, unlike a broadcast of the
+    constant, FullNode checks the size.
+    """
+    dtype = n.meta["val"].dtype
+    if isinstance(v, int):
+        # Let torch.full convert it. Through a double, a big int would be rounded
+        # before the fill rounds it to dtype. An int that an int dtype cannot hold
+        # raises here, which keeps the op on the CPU, where it raises too.
+        v = torch.full((), v, dtype=dtype, device="cpu").item()
+    out = P.make_or_get_slot(n)
+    big = isinstance(v, int) and float(v) != v
+    fill_out = P.make_tmp_slot()[1] if big else out
+    P.emit(
+        node_cls(
+            out=P.slot_to_tid(fill_out),
+            v=P.to_float_or_vid(0 if big else v),
+            scalar_type=torch_dtype_to_scalar_type(dtype),
+            **fields,
+        )
+    )
+    if big:
+        b = emit_lifted_constant(P, v, dtype)
+        P.emit(
+            AddNode(
+                a=P.slot_to_tid(fill_out), b=P.slot_to_tid(b), out=P.slot_to_tid(out)
+            )
+        )
+    return out
+
+
 _FULL_OPS: List[Tuple[List[Any], str, Optional[float]]] = [
     ([torch.ops.aten.full.default], "aten.full", None),
     ([torch.ops.aten.zeros.default], "aten.zeros", 0.0),
@@ -1072,30 +1114,7 @@ def _make_full_handler(op_name: str, fixed_fill: Optional[float]):
         shape = args[0]
         shape_iovs = [P.to_int_or_vid(d) for d in shape]
         v = args[1] if has_fill_arg else fixed_fill
-        dtype = n.meta["val"].dtype
-        out = P.make_or_get_slot(n)
-        # Of the dtypes MLX takes, only int64 holds ints a double cannot. Add such
-        # a fill to zeros as a constant: unlike a broadcast, FullNode checks the size.
-        big = isinstance(v, int) and dtype == torch.int64 and float(v) != v
-        full_out = P.make_tmp_slot()[1] if big else out
-        P.emit(
-            FullNode(
-                out=P.slot_to_tid(full_out),
-                shape=shape_iovs,
-                v=P.to_float_or_vid(0 if big else v),
-                scalar_type=torch_dtype_to_scalar_type(dtype),
-            )
-        )
-        if big:
-            fill = emit_lifted_constant(P, v, dtype)
-            P.emit(
-                AddNode(
-                    a=P.slot_to_tid(full_out),
-                    b=P.slot_to_tid(fill),
-                    out=P.slot_to_tid(out),
-                )
-            )
-        return out
+        return _emit_fill(P, FullNode, n, v, shape=shape_iovs)
 
     handler.__name__ = f"_{op_name.replace('.', '_')}_handler"
     handler.__doc__ = f"Handle {op_name} (table-driven full op)."
@@ -1114,7 +1133,7 @@ _FULL_LIKE_OPS: List[Tuple[List[Any], str, Optional[float]]] = [
 
 
 def _make_full_like_handler(op_name: str, fixed_fill: Optional[float]):
-    """Create a handler for full_like/zeros_like/ones_like: x -> FullLikeNode(x, v, dtype)."""
+    """Create a handler for full_like/zeros_like/ones_like: x -> a tensor of v like x."""
 
     has_fill_arg = fixed_fill is None
     n_args = 2 if has_fill_arg else 1
@@ -1134,26 +1153,8 @@ def _make_full_like_handler(op_name: str, fixed_fill: Optional[float]):
             op_name=op_name,
         )
 
-        x = args[0]
-        v = (
-            P.to_float_or_vid(args[1], n.meta["val"].dtype)
-            if has_fill_arg
-            else FloatOrVid.from_literal(fixed_fill)
-        )
-        dtype = n.kwargs.get("dtype")
-
-        out = P.make_or_get_slot(n)
-        P.emit(
-            FullLikeNode(
-                x=P.slot_to_tid(x),
-                out=P.slot_to_tid(out),
-                v=v,
-                scalar_type=(
-                    torch_dtype_to_scalar_type(dtype) if dtype is not None else None
-                ),
-            )
-        )
-        return out
+        v = args[1] if has_fill_arg else fixed_fill
+        return _emit_fill(P, FullLikeNode, n, v, x=P.slot_to_tid(args[0]))
 
     handler.__name__ = f"_{op_name.replace('.', '_')}_handler"
     handler.__doc__ = f"Handle {op_name} (table-driven full_like op)."
@@ -4818,19 +4819,7 @@ def _scalar_tensor_handler(P: MLXProgramBuilder, n: Node) -> Slot:
         layout=kwargs.get("layout"),
         op_name="aten.scalar_tensor",
     )
-    scalar_value = args[0]
-
-    out = P.make_or_get_slot(n)
-    dtype = n.meta["val"].dtype
-    P.emit(
-        FullNode(
-            out=P.slot_to_tid(out),
-            shape=[],  # 0-D tensor (scalar)
-            v=P.to_float_or_vid(scalar_value, dtype),
-            scalar_type=torch_dtype_to_scalar_type(dtype),
-        )
-    )
-    return out
+    return _emit_fill(P, FullNode, n, args[0], shape=[])  # 0-D tensor (scalar)
 
 
 @REGISTRY.register(target=[torch.ops.aten.tril.default])
