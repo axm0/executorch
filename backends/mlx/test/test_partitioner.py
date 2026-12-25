@@ -570,11 +570,11 @@ class TestMLXPartitionerLiftedScalars(unittest.TestCase):
                 self.assertLess(err, 1e-5)
 
     def test_int_floor_division(self):
-        # The next op must read whole numbers, also below 0. The last quotient is
-        # 2^24 + 1, which float32 cannot hold.
+        # The next op must read whole numbers, also below 0. The last quotients are
+        # 2^24 + 1 and its negative, which float32 cannot hold.
         class Quotient(nn.Module):
             def forward(self, i):
-                return (i // 3) * 2
+                return (i // 3) * (i // -3)
 
         i = torch.tensor([8, -8, 3 * 2**24 + 3])
         _, delegates, err = _run(Quotient(), (i,))

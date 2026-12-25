@@ -13,8 +13,7 @@ per backend:
 
   decompose_elu           Vulkan's partitioner does not claim aten.elu yet, so
                           without this swap the Mimi decoder splits at every
-                          ELU. The MLX export applies it too, but MLX no
-                          longer needs it.
+                          ELU.
   conv_transpose1d_as_2d  Older WebGPU runtimes have no 1-D transposed
                           convolution (use_webgpu_compat_ops).
   conv_transpose1d_as_conv1d

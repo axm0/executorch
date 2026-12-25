@@ -1068,7 +1068,8 @@ def _emit_fill(
     if isinstance(v, int):
         # Let torch.full convert it. Through a double, a big int would be rounded
         # before the fill rounds it to dtype. An int that an int dtype cannot hold
-        # raises here, which keeps the op on the CPU, where it raises too.
+        # raises here, which keeps the op on the CPU, where it raises too. An int
+        # above float16's range gives inf, as a float fill does.
         v = torch.full((), v, dtype=dtype, device="cpu").item()
     out = P.make_or_get_slot(n)
     big = isinstance(v, int) and float(v) != v
@@ -1540,15 +1541,11 @@ def _div_tensor_mode_handler(P: MLXProgramBuilder, n: Node) -> Slot:
 
     # Handle scalar b by creating a constant tensor
     if not isinstance(b, Slot):
-        b = P.make_or_get_constant(
-            f"_scalar_{b}", torch.tensor([b], dtype=n.meta["val"].dtype)
-        )
+        b = emit_lifted_constant(P, b, n.meta["val"].dtype)
 
     # Handle scalar a
     if not isinstance(a, Slot):
-        a = P.make_or_get_constant(
-            f"_scalar_{a}", torch.tensor([a], dtype=n.meta["val"].dtype)
-        )
+        a = emit_lifted_constant(P, a, n.meta["val"].dtype)
 
     if rounding_mode == "trunc":
         raise NotImplementedError(

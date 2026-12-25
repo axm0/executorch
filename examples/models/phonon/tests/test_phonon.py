@@ -284,8 +284,7 @@ class TestPrograms(unittest.TestCase):
         self._check_swaps("cuda", [1, 2])
 
     def test_mlx_swaps_preserve_outputs(self):
-        # 7 ELUs, the depthwise upsampler, 2 decoder transposed convs.
-        self._check_swaps("mlx", [7, 1, 2])
+        self._check_swaps("mlx", [1, 2])
 
     def test_conv_transpose_as_conv_matches(self):
         torch.manual_seed(0)
