@@ -1887,7 +1887,7 @@ def sdpa_decode_splitk(
     Tracks a stable online-softmax maximum per split, then rescales partial
     results by the global maximum during reduction.
 
-    Takes the args of sdpa(), but output_like_query, for use with torch.cond.
+    Takes the args of sdpa() and phi, but no output_like_query, for use with torch.cond.
     enable_gqa is accepted but ignored — GQA is handled natively via
     H_q // H_kv grouping; no packed-GQA tradeoff exists at L_q=1.
 
@@ -2424,7 +2424,7 @@ def sdpa_small_query_splitk(
     Tracks a stable online-softmax maximum per split, then rescales partial
     results by the global maximum during reduction.
 
-    Takes the args of sdpa(), but output_like_query, for use with torch.cond.
+    Takes the args of sdpa() and phi, but no output_like_query, for use with torch.cond.
     enable_gqa is accepted but ignored — GQA is handled natively via
     H_q // H_kv grouping; query rows and GQA groups share each KV tile.
 

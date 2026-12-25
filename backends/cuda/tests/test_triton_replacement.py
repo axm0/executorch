@@ -236,11 +236,7 @@ class PlannedReplacementTest(unittest.TestCase):
                 fail()
             return real_call(op, *args, **kwargs)
 
-        return {
-            "the kernel on fake values": mock.patch.object(
-                torch._ops.OpOverload, "__call__", fail_in_the_kernel
-            ),
-            "the second view": fail_at(operator.getitem),
+        faults = {
             "node creation": fail_at(_SIGMOID),
             "rewiring the second user": mock.patch.object(
                 torch.fx.Node, "replace_input_with", fail_after_the_first_user
@@ -249,6 +245,16 @@ class PlannedReplacementTest(unittest.TestCase):
                 torch.fx.Graph, "erase_node", fail_erasing_the_original
             ),
         }
+        faults_of_views = {
+            "the kernel on fake values": mock.patch.object(
+                torch._ops.OpOverload, "__call__", fail_in_the_kernel
+            ),
+            "the second view": fail_at(operator.getitem),
+        }
+        for strided, steps in ((0, faults), (1, {**faults_of_views, **faults})):
+            self.strided = strided
+            rewired.clear()
+            yield from steps.items()
 
     def assertUnchanged(self, graph_module, before):
         graph_module.graph.lint()
@@ -256,11 +262,10 @@ class PlannedReplacementTest(unittest.TestCase):
         self.assertNotIn(_SIGMOID, _targets(graph_module))
 
     def test_failures_keep_the_node_the_regular_lowering_runs(self):
-        for step, fault in self.faults().items():
-            self.strided = int(step != "erasing")
+        for step, fault in self.faults():
             graph_module = _graph()
             before = _nodes(graph_module)
-            with self.subTest(step=step):
+            with self.subTest(step=step, strided=self.strided):
                 with fault:
                     self.run_pass(graph_module)
                 self.assertUnchanged(graph_module, before)
@@ -269,10 +274,10 @@ class PlannedReplacementTest(unittest.TestCase):
         from executorch.backends.cuda.triton import routing
 
         self.legal = {"fake"}
-        for step, fault in self.faults().items():
+        for step, fault in self.faults():
             graph_module = _graph()
             before = _nodes(graph_module)
-            with self.subTest(step=step):
+            with self.subTest(step=step, strided=self.strided):
                 with fault, self.assertRaisesRegex(
                     routing.ReplacementError,
                     r"relu\(x\) \(inductor: only a kernel; fake: legal\)",

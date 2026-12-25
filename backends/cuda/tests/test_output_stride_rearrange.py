@@ -231,6 +231,15 @@ class TestOutputStrideRearrange(unittest.TestCase):
 
         self._check_sdpa(SDPASparseMask().eval(), (q, k, v), "sparse-mask")
 
+    def test_masked_sdpa_of_split_heads(self):
+        """The kernel reads the heads in place, on ROCm too."""
+        torch.manual_seed(0)
+        module = _Attention(nn.Identity, 4, 64).cuda().eval()
+        x = torch.randn(2, 8, 64, dtype=torch.bfloat16, device="cuda")
+        mask = torch.ones(2, 1, 8, 8, dtype=torch.bool, device="cuda").tril()
+
+        self._check_sdpa(module, (x, mask), "split-heads")
+
     def test_simple_add_no_rearrange(self):
         """Simple add — fast path, no stride mismatch."""
 
@@ -366,17 +375,17 @@ class _ShiftedKeys(nn.Module):
 class _Attention(nn.Module):
     """Heads split from one projection and joined for the next layer."""
 
-    def __init__(self, last, heads):
+    def __init__(self, last, heads, width):
         super().__init__()
-        self.qkv = nn.Linear(64, 192, dtype=torch.bfloat16)
-        self.last = last(64, 64, dtype=torch.bfloat16)
+        self.qkv = nn.Linear(width, 3 * width, dtype=torch.bfloat16)
+        self.last = last(width, width, dtype=torch.bfloat16)
         self.heads = heads
 
-    def forward(self, x):
-        qkv = self.qkv(x).view(2, -1, 3, self.heads, 64 // self.heads)
+    def forward(self, x, mask=None):
+        qkv = self.qkv(x).view(2, -1, 3, self.heads, x.shape[2] // self.heads)
         qkv = qkv.permute(2, 0, 3, 1, 4)
-        y = F.scaled_dot_product_attention(*qkv.unbind(0))
-        return self.last(y.transpose(1, 2).reshape(2, -1, 64))
+        y = F.scaled_dot_product_attention(*qkv.unbind(0), mask)
+        return self.last(y.transpose(1, 2).reshape(x.shape))
 
 
 class _DecodedToken(nn.Module):
@@ -615,31 +624,35 @@ class TestStridedOutputWithCudaGraph(unittest.TestCase):
                     expected = [t.cpu() for t in eager(x.cuda())]
                     torch.testing.assert_close(outs, expected, atol=2e-2, rtol=2e-2)
 
-    def test_attention_copies_no_heads_in_a_graph(self):
+    def test_attention_copies_only_padded_heads_in_a_graph(self):
         tokens = torch.export.Dim("tokens", min=2, max=64)
         # Inductor can fuse the copy that joins the heads into the next matrix
-        # product, so the last programs end without a product.
-        for last, heads, dynamic_shapes in (
-            (nn.Linear, 4, None),
-            (nn.Linear, 4, ({1: tokens},)),
-            (nn.Identity, 4, None),
-            (nn.Identity, 4, ({1: tokens},)),
-            (nn.Identity, 32, None),
+        # product, so the last programs end without a product. It pads a projection
+        # to 180 values, not one to 120. Views of a padded one would be wrong.
+        for last, heads, width, dynamic_shapes in (
+            (nn.Linear, 4, 64, None),
+            (nn.Linear, 4, 64, ({1: tokens},)),
+            (nn.Identity, 4, 64, None),
+            (nn.Identity, 4, 64, ({1: tokens},)),
+            (nn.Identity, 32, 64, None),
+            (nn.Identity, 2, 40, ({1: tokens},)),
+            (nn.Identity, 3, 60, ({1: tokens},)),
         ):
             torch.manual_seed(0)
-            module = _Attention(last, heads).cuda().eval()
+            module = _Attention(last, heads, width).cuda().eval()
             # A program for any length sees a new one at the capture.
             first = 5 if dynamic_shapes is None else 3
             inputs = [
-                torch.randn(2, n, 64, dtype=torch.bfloat16)
+                torch.randn(2, n, width, dtype=torch.bfloat16)
                 for n in [first] * 3 + [5] * 4
             ]
-            with _RuntimeLog() as log:
+            padding = torch._inductor.config.patch(force_shape_pad=width != 64)
+            with _RuntimeLog() as log, padding:
                 outputs = self._run_with_cuda_graph(
                     module, (inputs[-1].cuda(),), inputs, dynamic_shapes
                 )
             self.assertIn("captured and instantiated for 'forward'", log.text)
-            self.assertEqual(self._copies_of_heads(), [])
+            self.assertEqual(bool(self._copies_of_heads()), width == 60)
             for i, (x, out) in enumerate(zip(inputs, outputs)):
                 with self.subTest(heads=heads, dynamic=dynamic_shapes, call=i):
                     with torch.no_grad():
