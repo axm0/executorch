@@ -1065,11 +1065,13 @@ def _emit_fill(
     constant, FullNode checks the size.
     """
     dtype = n.meta["val"].dtype
-    if isinstance(v, int):
+    # For int64, the node itself raises for a float that does not fit.
+    narrow_int = not (dtype.is_floating_point or dtype in (torch.bool, torch.int64))
+    if isinstance(v, int) or (narrow_int and isinstance(v, float)):
         # Let torch.full convert it. Through a double, a big int would be rounded
-        # before the fill rounds it to dtype. An int that an int dtype cannot hold
-        # raises here, which keeps the op on the CPU, where it raises too. An int
-        # above float16's range gives inf, as a float fill does.
+        # before the fill rounds it to dtype. A number that eager refuses for an int
+        # dtype raises here, which keeps the op on the CPU, where it raises too. An
+        # int above float16's range gives inf, as a float fill does.
         v = torch.full((), v, dtype=dtype, device="cpu").item()
     out = P.make_or_get_slot(n)
     big = isinstance(v, int) and float(v) != v

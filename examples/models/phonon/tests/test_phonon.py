@@ -477,6 +477,16 @@ class TestExport(unittest.TestCase):
         )
         self.assertEqual(node_types["XNNConvTranspose2d"], 0, node_types)
 
+    def test_mlx_lowering_delegates(self):
+        try:
+            from executorch.backends.mlx import MLXPartitioner  # noqa: F401
+        except ImportError:
+            self.skipTest("MLX backend not available")
+        _, _, delegation, _ = self._lower("mlx")
+        for method, summary in delegation.items():
+            self.assertEqual(summary["delegates"], 1, method)
+            self.assertEqual(summary["non_delegated_ops"], [], method)
+
 
 class TestHost(unittest.TestCase):
     def test_prepare_text(self):

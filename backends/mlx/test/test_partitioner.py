@@ -463,11 +463,15 @@ class TestMLXPartitionerIntFill(unittest.TestCase):
         # 2^31 is out of range for int32, so the fill stays on the CPU, which
         # raises. A valid int32 fill stays on MLX.
         i = torch.zeros(2, dtype=torch.int32)
-        program = _lower(Fill(2**31), (i,))
-        self.assertEqual(_cpu_ops(program), {"aten.full.out"})
-        method = Runtime.get().load_program(program.buffer).load_method("forward")
-        with self.assertRaisesRegex(RuntimeError, r"opt_val_casted\.has_value"):
-            method.execute([i])
+        for v in (2**31, 2.0**31):
+            with self.subTest(v=v, dtype=i.dtype):
+                program = _lower(Fill(v), (i,))
+                self.assertEqual(_cpu_ops(program), {"aten.full.out"})
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                with self.assertRaisesRegex(RuntimeError, r"opt_val_casted\.has_value"):
+                    method.execute([i])
         for v in (-(2**31), 0, 2**31 - 1):
             with self.subTest(v=v, dtype=i.dtype):
                 model = Fill(v)
@@ -717,14 +721,20 @@ class TestMLXPartitionerLiftedScalars(unittest.TestCase):
         )
         for passes in (None, get_default_passes()):
             with self.subTest(default_passes=passes is not None):
-                program = to_edge_transform_and_lower(
+                edge = to_edge_transform_and_lower(
                     export(ScaledAdd(), (h, g, k, b), strict=False),
                     transform_passes=passes,
                     partitioner=[MLXPartitioner()],
                     compile_config=EdgeCompileConfig(
                         _check_ir_validity=False, _skip_dim_order=True
                     ),
-                ).to_executorch()
+                )
+                (delegate,) = edge.exported_program().graph_module.children()
+                nodes = delegate.original_module.graph.nodes
+                ops = [str(n.target) for n in nodes if n.kwargs.get("alpha") == 2]
+                in_place = any("aten.sub_.Tensor" in op for op in ops)
+                self.assertEqual(in_place, passes is not None, ops)
+                program = edge.to_executorch()
                 self.assertEqual(_cpu_ops(program), set())
                 method = (
                     Runtime.get().load_program(program.buffer).load_method("forward")

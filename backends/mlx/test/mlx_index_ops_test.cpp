@@ -7,8 +7,8 @@
  */
 
 // Index-op guards, driven with hand-built nodes. No lowered program can trigger
-// the gather guard today. A lowered scatter_add whose index has the rank of x
-// returns x with or without its guard, because MLX does that too.
+// the gather guard today. On an empty axis, a lowered scatter_add whose index
+// has the rank of x returns x with or without its guard, because MLX does too.
 
 #include "MLXInterpreter.h"
 
