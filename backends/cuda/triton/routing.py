@@ -25,11 +25,15 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import operator
 from dataclasses import dataclass
 from typing import Any, Optional
 
 import torch
+from executorch.exir.dialects._ops import ops as exir_ops
 from torch.fx import Graph, Node
+from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.fx.node import map_arg
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -53,6 +57,8 @@ class Candidate:
     kernel: Any = None
     args: tuple[Any, ...] = ()
     kwargs: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # How many of the first args the kernel reads through their strides, as views.
+    strided: int = 0
 
 
 @dataclass(frozen=True)
@@ -134,24 +140,91 @@ def device_supports(min_capability: int, device: torch.device) -> bool:
     return 10 * major + minor >= min_capability
 
 
+# The ops that split heads, as views. Most are copies in the graph, the others views.
+_VIEWS = {
+    exir_ops.edge.aten.permute_copy.default: exir_ops.edge.aten.permute.default,
+    exir_ops.edge.aten.select.int: exir_ops.edge.aten.select.int,
+    exir_ops.edge.aten.slice.Tensor: exir_ops.edge.aten.slice.Tensor,
+    exir_ops.edge.aten.split.Tensor: exir_ops.edge.aten.split.Tensor,
+    exir_ops.edge.aten.split_with_sizes_copy.default: exir_ops.edge.aten.split_with_sizes.default,
+    exir_ops.edge.aten.transpose_copy.int: exir_ops.edge.aten.transpose.int,
+    exir_ops.edge.aten.unbind_copy.int: exir_ops.edge.aten.unbind.int,
+    exir_ops.edge.aten.view_copy.default: exir_ops.edge.aten.reshape.default,
+    operator.getitem: operator.getitem,
+}
+
+# Not bmm and matmul: their results can be padded or transposed copies of a product.
+_PRODUCTS = (
+    exir_ops.edge.aten.addmm.default,
+    exir_ops.edge.aten.linear.default,
+    exir_ops.edge.aten.mm.default,
+)
+
+
+def _is_stored(node: Node) -> bool:
+    """Whether ``node`` is an input or a product that Inductor stores as it is. It
+    computes most other tensors again in every kernel that reads them."""
+    if node.op == "placeholder":
+        return True
+    # Inductor may pad a width that is no multiple of 8.
+    if node.target not in _PRODUCTS or not statically_known_true(
+        node.meta["val"].shape[-1] % 8 == 0
+    ):
+        return False
+    # PyTorch adds the bias in a step of its own if a linear reads a slice.
+    biased = node.target == exir_ops.edge.aten.linear.default and len(node.args) > 2
+    source = node.args[0].target
+    return not (biased and _VIEWS.get(source) == source)
+
+
+def _as_views(arg: Node) -> Node:
+    """New views of the tensor that ``arg`` was copied from, or ``arg`` itself if
+
+    - Inductor may not store that tensor: every view would get a buffer of its own;
+    - a row would get gaps;
+    - an offset may not fit in int32, in which the kernels compute them.
+    """
+    steps, view = [], arg
+    while view.target in _VIEWS and not view.kwargs:
+        steps.insert(0, (_VIEWS[view.target], view.args[1:]))
+        view = view.args[0]
+    if not _is_stored(view):
+        return arg
+    values = [view.meta["val"]]
+    for op, args in steps:
+        values.append(op(values[-1], *map_arg(args, lambda n: n.meta["val"])))
+    sizes, strides = values[-1].shape, values[-1].stride()
+    end = sum((size - 1) * stride for size, stride in zip(sizes, strides))
+    fits = statically_known_true(end < 2**31)
+    if not fits or not statically_known_true(strides[-1] == 1):
+        return arg
+    for (op, args), value in zip(steps, values[1:]):
+        view = view.graph.call_function(op, (view, *args))
+        view.meta["val"] = value
+    return view
+
+
 def replace(
     graph: Graph, node: Node, plan: ReplacementPlan, choice: Candidate
 ) -> Optional[Node]:
     """Replaces ``node`` with ``choice.kernel(*choice.args, **choice.kwargs)``
-    as one transaction, and returns the new node.
+    as one transaction, and returns the new node. The first ``choice.strided``
+    args can become new views, and the new value then comes from the kernel.
 
     Every user's arguments are saved before they are rewired, so a failure at
-    any step restores them all and removes the new node; then, if the regular
+    any step restores them all and removes the new nodes; then, if the regular
     lowering can run the call, it logs and returns None, and otherwise
     raises. A pure node that only ``node`` used (e.g. a transpose the
     replacement reads around) is removed with it.
     """
     saved = {user: (user.args, user.kwargs) for user in node.users}
     inputs = list(node.all_input_nodes)
-    new_node: Optional[Node] = None
+    before = node.prev
     try:
         with graph.inserting_before(node):
-            new_node = graph.call_function(choice.kernel, choice.args, choice.kwargs)
+            views = map_arg(choice.args[: choice.strided], _as_views)
+            args = (*views, *choice.args[choice.strided :])
+            new_node = graph.call_function(choice.kernel, args, choice.kwargs)
         new_node.meta = node.meta.copy()
         for user in saved:
             user.replace_input_with(node, new_node)
@@ -159,8 +232,8 @@ def replace(
     except Exception as e:
         for user, (args, kwargs) in saved.items():
             user.args, user.kwargs = args, kwargs
-        if new_node is not None:
-            graph.erase_node(new_node)
+        while node.prev is not before:
+            graph.erase_node(node.prev)
         if not plan.regular_lowering_runs_it():
             raise ReplacementError(
                 f"{plan.signature} ({plan.describe()}): replacing {node.name} "
