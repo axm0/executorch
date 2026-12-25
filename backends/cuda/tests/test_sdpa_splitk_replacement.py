@@ -486,6 +486,46 @@ class TestSDPAReadsViews(unittest.TestCase):
                 strides = self._strides(attend, shapes)
                 self.assertEqual(strides[:3], [self.SPLIT] * 3)
 
+    def test_joined_heads_are_not_copied(self):
+        def joined(x):
+            y = F.scaled_dot_product_attention(*self._split(x))
+            return y.transpose(1, 2).reshape(2, -1, 64)
+
+        def tokens_first(x):
+            # As nn.MultiheadAttention does.
+            q = x.view(2, 60, 16).transpose(0, 1).view(5, 12, 2, 16)
+            y = F.scaled_dot_product_attention(q, q, q)
+            return y.permute(2, 0, 1, 3).reshape(2, 5, 192)
+
+        def returned_too(x):
+            y = F.scaled_dot_product_attention(*self._split(x))
+            return y, y.transpose(1, 2).reshape(2, -1, 64)
+
+        def masked(x):
+            mask = x[:, None, :, :1] < x[:, None, None, :, 0]
+            y = F.scaled_dot_product_attention(*self._split(x), mask)
+            return y.transpose(1, 2).reshape(2, -1, 64)
+
+        def grouped(x):
+            q, k, v = self._split(x)
+            k, v = k[:, :2], v[:, :2]
+            y = F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+            return y.transpose(1, 2).reshape(2, -1, 64)
+
+        dynamic = ({1: torch.export.Dim("tokens", min=2, max=64)},)
+        for attend, shapes, strides in (
+            # The order of the query.
+            (joined, None, (16, 64, 1)),
+            (joined, dynamic, (16, 64, 1)),
+            (masked, None, (16, 64, 1)),
+            (grouped, None, (16, 64, 1)),
+            (tokens_first, None, (16, 960, 1)),
+            # Contiguous for a reader that does not transpose.
+            (returned_too, None, (80, 16, 1)),
+        ):
+            with self.subTest(attend=attend.__name__, dynamic=shapes is not None):
+                self.assertEqual(self._strides(attend, shapes)[3], strides)
+
     def test_split_k_reads_views(self):
         _require_splitk(self)
 

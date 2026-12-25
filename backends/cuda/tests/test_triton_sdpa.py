@@ -219,6 +219,37 @@ class TestTritonSdpa(unittest.TestCase):
                     self.assertFalse(torch.isnan(out).any())
                     self.assertLess(_max_abs_error(out, ref), MAX_ABS_TOL)
 
+    def test_output_like_query(self):
+        """The same result, dense in the dim order of a query that is not dense."""
+        for D, L, H_kv in itertools.product((64, 80), (3, 40), (4, 2)):
+            with self.subTest(D=D, L=L, H_kv=H_kv):
+                torch.manual_seed(42)
+                # Heads split from one projection for q, k and v.
+                x = torch.randn(2, L, 3, 4, D, dtype=torch.bfloat16, device="cuda")
+                q, k, v = x.transpose(1, 3).unbind(2)
+                k, v = k[:, :H_kv], v[:, :H_kv]
+                out = self.sdpa(q, k, v, enable_gqa=H_kv != 4, output_like_query=True)
+                self.assertEqual(out.stride(), (L * 4 * D, D, 4 * D, 1))
+                dense = self.sdpa(q, k, v, enable_gqa=H_kv != 4)
+                self.assertTrue(torch.equal(out, dense))
+                ref = _reference_sdpa(q, k, v)
+                self.assertLess(_max_abs_error(out, ref), MAX_ABS_TOL)
+
+    def test_output_like_query_with_kv_len(self):
+        """The output of split-K stays contiguous, whatever the query looks like."""
+        torch.manual_seed(42)
+        q = torch.randn(4, 2, 1, 64, dtype=torch.bfloat16, device="cuda")
+        q = q.transpose(0, 1)
+        k, v = torch.randn(2, 2, 4, 300, 64, dtype=torch.bfloat16, device="cuda")
+        kv_len = torch.tensor(280, device="cuda")
+        out = self.sdpa(q, k, v, kv_len=kv_len, output_like_query=True)
+        self.assertTrue(out.is_contiguous())
+        ref = _reference_sdpa(q, k[:, :, :280], v[:, :, :280])
+        self.assertLess(_max_abs_error(out, ref), MAX_ABS_TOL)
+        q, k, v, kv_len = (t.to("meta") for t in (q, k, v, kv_len))
+        fake = self.sdpa(q, k, v, kv_len=kv_len, output_like_query=True)
+        self.assertTrue(fake.is_contiguous())
+
     # ------------------------------------------------------------------
     # GQA tests
     # ------------------------------------------------------------------

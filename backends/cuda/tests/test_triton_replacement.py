@@ -229,7 +229,17 @@ class PlannedReplacementTest(unittest.TestCase):
 
             return mock.patch.object(torch.fx.Graph, "call_function", call_function)
 
+        real_call = torch._ops.OpOverload.__call__
+
+        def fail_in_the_kernel(op, *args, **kwargs):
+            if op is _SIGMOID:
+                fail()
+            return real_call(op, *args, **kwargs)
+
         return {
+            "the kernel on fake values": mock.patch.object(
+                torch._ops.OpOverload, "__call__", fail_in_the_kernel
+            ),
             "the second view": fail_at(operator.getitem),
             "node creation": fail_at(_SIGMOID),
             "rewiring the second user": mock.patch.object(
