@@ -569,6 +569,17 @@ class TestMLXPartitionerLiftedScalars(unittest.TestCase):
                 # Metal's pow need not round exactly like eager's.
                 self.assertLess(err, 1e-5)
 
+    def test_int_floor_division(self):
+        # The next op must read whole numbers, also below 0. The last quotient is
+        # 2^24 + 1, which float32 cannot hold.
+        class Quotient(nn.Module):
+            def forward(self, i):
+                return (i // 3) * 2
+
+        i = torch.tensor([8, -8, 3 * 2**24 + 3])
+        _, delegates, err = _run(Quotient(), (i,))
+        self.assertEqual((delegates, err), (1, 0))
+
     def test_half_tensor_and_scalar(self):
         # Eager multiplies and divides float16 and bfloat16 by a float32 scalar
         # and rounds each result once. In float16, 65536 is inf, and 2 * 65536

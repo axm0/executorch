@@ -2202,9 +2202,8 @@ def _moe_gather_inputs_handler(P: MLXProgramBuilder, n: Node):
         )
 
         top_k_const = emit_lifted_constant(P, top_k, torch.int32)
-        # FloorDivideNode routes integer tensors through mlx::divide, which
-        # promotes to float (at_least_float). Cast back before Take — otherwise
-        # gather rejects the indices ("must be integral").
+        # An older runtime gives a float32 quotient for ints. Cast it back, as Take
+        # needs an int index.
         _, row_idx_f_slot = P.make_tmp_slot()
         P.emit(
             FloorDivideNode(
