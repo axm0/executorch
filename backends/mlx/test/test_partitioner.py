@@ -117,17 +117,17 @@ def _cpu_ops(program) -> set:
     }
 
 
-def _cast_targets(program) -> list:
-    """The scalar_type of every AsTypeNode in the first MLX delegate, in order."""
+def _cast_targets(program, op_name="AsTypeNode") -> list:
+    """The scalar_type of every op_name node in the first MLX delegate, in order."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "model.pte"
         path.write_bytes(program.buffer)
         chains = inspect_pte_file(path)["graph"]["instruction_chains"]
     return [
-        instr["scalar_type"]
+        instr.get("scalar_type")
         for chain in chains
         for instr in chain["instructions"]
-        if instr["op_name"] == "AsTypeNode"
+        if instr["op_name"] == op_name
     ]
 
 
@@ -374,7 +374,8 @@ class TestMLXPartitionerIntFill(unittest.TestCase):
 
         # masked_fill and where with an int64 fill call scalar_tensor. A
         # full_like on the CPU between MLX ops would split the delegate, and one
-        # that takes its input's dtype at run time could round the int.
+        # that takes its input's dtype at run time could round the int: i // 3 is
+        # a float32 tensor in older runtimes.
         class Fill(nn.Module):
             def __init__(self, fill):
                 super().__init__()
@@ -396,6 +397,11 @@ class TestMLXPartitionerIntFill(unittest.TestCase):
                 program = _lower(model, (i,))
                 self.assertEqual(_cpu_ops(program), set())
                 self.assertEqual(_delegate_count(program), 1)
+                if name.startswith("full_like"):
+                    self.assertEqual(
+                        _cast_targets(program, "FullLikeNode"),
+                        [torch_dtype_to_scalar_type(torch.int64)],
+                    )
                 method = (
                     Runtime.get().load_program(program.buffer).load_method("forward")
                 )

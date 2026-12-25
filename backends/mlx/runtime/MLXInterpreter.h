@@ -891,7 +891,7 @@ inline void exec_silu(const SiluNode& n, ExecutionState& st, StreamOrDevice s) {
     // The compiled function cannot take `s`, so `s` becomes the default stream
     // for this call: MLX keys compiled traces by it and runs the uncompiled
     // fallback on it. A trace lives until its thread ends, so each loaded
-    // program leaves a few KB per dtype and rank. The default stream is per
+    // delegate leaves a few KB per dtype and rank. The default stream is per
     // thread. The default device it also sets is process-wide, so MLXBackend
     // holds mlx_global_mutex() here.
     StreamContext ctx(to_stream(s));

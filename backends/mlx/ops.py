@@ -579,6 +579,7 @@ def _emit_addsub(
     cast_back = None
     if alpha != 1:
         alpha_slot = emit_lifted_constant(P, alpha, dtype)
+        # Not for bfloat16: its range is about float32's, and this needs more memory.
         if dtype == torch.float16:
             # Like eager's vectorized x86 kernel, round alpha to float16, scale in
             # float32 and round once: 2 * b can overflow where a + 2 * b does not.
